@@ -8,6 +8,10 @@ import tkinter as tk
 from tkinter import ttk
 import time
 import files
+import version
+
+# Paths of the files the killed processes were running from (filled by kill_running_script)
+running_instance_paths = []
 
 def update_status(message, *progressvalue : int):
     status_label.config(text=message)
@@ -142,12 +146,12 @@ def uninstall_using_startup_script():
         update_microstatus("Depricated startup shortcut not found.")
         return False
 
-def kill_process_and_children(proc, exclude_pid=None):
+def kill_process_and_children(proc, exclude_pids=()):
     try:
         children = proc.children(recursive=True)
         for child in children:
-            # Skip killing the excluded PID even if it's a child
-            if exclude_pid and child.pid == exclude_pid:
+            # Skip killing the excluded PIDs even if they are children
+            if child.pid in exclude_pids:
                 update_microstatus(f"Skipping child process {child.pid} (excluded)")
                 continue
             update_microstatus(f"Terminating child process {child.pid}")
@@ -160,14 +164,32 @@ def kill_process_and_children(proc, exclude_pid=None):
     except Exception as e:
         update_microstatus(f"Error killing process {proc.pid}: {e}")
 
+def save_running_instance_path(path):
+    path = os.path.abspath(path)
+    if path not in running_instance_paths:
+        running_instance_paths.append(path)
+        update_microstatus(f"Running instance located at: {path}")
+
+def uninstall_using_running_instance():
+    if not running_instance_paths:
+        update_microstatus("No running instance paths to remove.")
+        return
+    for path in running_instance_paths:
+        if os.path.isfile(path):
+            remove_target_file_config_and_log(path)
+        else:
+            update_microstatus(f"Running instance file no longer exists: {path}")
+
 def kill_running_script(script_name, exe_name=None, exclude_current_pid=False):
     found = False
-    current_pid = os.getpid() if exclude_current_pid else None
-    
+    # A --onefile exe runs as two processes with the same name: a launcher (our parent)
+    # and the real Python process (us). Both must be skipped, or we kill ourselves.
+    exclude_pids = {os.getpid(), os.getppid()} if exclude_current_pid else set()
+
     for proc in psutil.process_iter(['pid', 'name', 'cmdline']):
         try:
             # Skip current process if exclusion is requested
-            if current_pid and proc.pid == current_pid:
+            if proc.pid in exclude_pids:
                 update_microstatus(f"Skipping current process {proc.pid}")
                 continue
                 
@@ -176,13 +198,17 @@ def kill_running_script(script_name, exe_name=None, exclude_current_pid=False):
 
             if 'python' in proc_name:
                 # Check if any argument matches the script filename exactly (case-insensitive)
-                if any(os.path.basename(arg).lower() == script_name.lower() for arg in cmdline):
+                script_args = [arg for arg in cmdline if os.path.basename(arg).lower() == script_name.lower()]
+                if script_args:
+                    # The script path may be relative to the folder the process was started from
+                    save_running_instance_path(os.path.join(proc.cwd(), script_args[0]))
                     update_microstatus(f"Killing python process {proc.pid} running {script_name}")
-                    kill_process_and_children(proc, exclude_pid=current_pid)
+                    kill_process_and_children(proc, exclude_pids)
                     found = True
             elif exe_name and proc_name == exe_name.lower():
+                save_running_instance_path(proc.exe())
                 update_microstatus(f"Killing executable process {proc.pid} named {exe_name}")
-                kill_process_and_children(proc, exclude_pid=current_pid)
+                kill_process_and_children(proc, exclude_pids)
                 found = True
         except psutil.NoSuchProcess:
             pass
@@ -277,6 +303,7 @@ def run_uninstall_process(root, exclude_current_process=True):
         
         update_status("Removing shortcuts and files...")
         try:
+            uninstall_using_running_instance()
             uninstall_using_startup_script()
             uninstall_using_scheduledtask()
             update_status("Files and shortcuts removed.",70)
@@ -297,10 +324,12 @@ def run_uninstall_process(root, exclude_current_process=True):
         tk.Button(button_frame, text="Ok", justify="center", width=10, command=root.destroy).pack(side="left", padx=(0, 5))
         tk.Button(button_frame, text="Create Log File", justify="center", width=12, command=create_log_file).pack(side="left", padx=(5, 0))
         if not errored:
-            root.after(1000, update_status("Uninstall complete! Closing in 3..."))
-            root.after(1000, update_status("Uninstall complete! Closing in 2..."))
-            root.after(1000, update_status("Uninstall complete! Closing in 1..."))
-            root.destroy()
+            # root.after(ms, func) runs func later - so we pass a lambda, not the result of a call.
+            # The delays count from now, so they are 0, 1000 and 2000 ms (not 1000 each).
+            root.after(0, lambda: update_status("Uninstall complete! Closing in 3..."))
+            root.after(1000, lambda: update_status("Uninstall complete! Closing in 2..."))
+            root.after(2000, lambda: update_status("Uninstall complete! Closing in 1..."))
+            root.after(3000, root.destroy)
         else:
             update_status("Uninstall complete! (With errors)")
         
@@ -317,6 +346,64 @@ def uninstall_imagetomaple(exclude_current_process=False):
     root.after(1000, lambda: run_uninstall_process(root, exclude_current_process))
     root.mainloop()
     print("Uninstall complete.")
+
+# --- Silent self-uninstall (used from the tray menu of the running app) ---
+
+def uninstall_running_app_silently():
+    """Uninstall the app that is running this code, without any UI.
+    The scheduled task is removed now. The exe, config and log are locked while
+    the app runs, so a hidden helper deletes them the moment the app has exited.
+    The caller must close the app right after calling this."""
+    delete_startup_task()
+    start_delete_helper(get_own_files(), get_own_pids())
+
+def delete_startup_task():
+    task_name = "ImageToMapleStartup " + version.__version__
+    subprocess.run(
+        ["schtasks", "/delete", "/tn", task_name, "/f"],
+        capture_output=True,
+        creationflags=subprocess.CREATE_NO_WINDOW
+    )
+
+def get_own_files():
+    frozen = getattr(sys, 'frozen', False)
+    app_dir = Path(sys.executable).parent if frozen else Path(__file__).parent
+    own_files = [app_dir / "config.json", app_dir / "imagetomaple.log"]
+    if frozen:
+        # Only delete the program itself when it is the built exe - never your source code
+        own_files.append(Path(sys.executable))
+    return own_files
+
+def get_own_pids():
+    # In a --onefile exe the launcher (our parent) also locks the exe until it exits
+    if getattr(sys, 'frozen', False):
+        return [os.getpid(), os.getppid()]
+    return [os.getpid()]
+
+def start_delete_helper(paths, pids):
+    # PowerShell script: wait until our processes are gone, then delete the files.
+    # The retry loop covers the short moment where Windows still holds the file lock.
+    path_list = ",".join("'" + str(p).replace("'", "''") + "'" for p in paths)
+    pid_list = ",".join(str(pid) for pid in pids)
+    script = (
+        f"$paths = @({path_list}); "
+        f"Wait-Process -Id {pid_list} -ErrorAction SilentlyContinue; "
+        "foreach ($i in 1..40) { "
+        "$left = @($paths | Where-Object { Test-Path -LiteralPath $_ }); "
+        "if ($left.Count -eq 0) { break }; "
+        "Remove-Item -LiteralPath $left -Force -ErrorAction SilentlyContinue; "
+        "Start-Sleep -Milliseconds 250 }"
+    )
+    command = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script]
+    # CREATE_NO_WINDOW: hidden console. (DETACHED_PROCESS does NOT work - PowerShell
+    # then silently does nothing.) The helper keeps running after we exit.
+    flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+    try:
+        # Also leave our job object (if any), so the helper isn't killed together with us
+        subprocess.Popen(command, creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB)
+    except OSError:
+        # Breaking away isn't allowed in this job - start it normally instead
+        subprocess.Popen(command, creationflags=flags)
 
 if __name__ == "__main__":
     # When run standalone, don't exclude current process

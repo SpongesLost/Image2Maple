@@ -28,10 +28,16 @@ def _get_task(task_name):
         )
     return [x for x in result.stdout.splitlines() if task_name in x]
 
-def is_installed(task_name="ImageToMapleStartup") -> bool:
+def is_task_installed(task_name="ImageToMapleStartup") -> bool:
     try:
         tasks = _get_task(task_name)
         return not len(tasks) == 0
+    except:
+        return False
+
+def path_exists(config_path) -> bool:
+    try:
+        return config_path.exists()
     except:
         return False
 

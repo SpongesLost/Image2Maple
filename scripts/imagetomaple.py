@@ -10,7 +10,7 @@ import version
 # Constants
 SCRIPT_DIR = Path(sys.executable).parent if getattr(sys, 'frozen', False) else Path(__file__).parent
 print(SCRIPT_DIR)
-DEFAULT_MAPLE_PATH = r"C:\Program Files\Maple 2025\bin.X86_64_WINDOWS\cmaple.exe"
+DEFAULT_MAPLE_PATH = r"C:\Program Files\Maple 2026\bin.X86_64_WINDOWS\cmaple.exe"
 LOG_FILE = SCRIPT_DIR / 'imagetomaple.log'
 print(LOG_FILE)
 logging.basicConfig(
@@ -34,7 +34,9 @@ from win32gui import GetWindowText, GetForegroundWindow
 import subprocess
 import maple
 import pystray
-from uninstallimagetomaple import uninstall_imagetomaple
+from uninstallimagetomaple import uninstall_imagetomaple, uninstall_running_app_silently
+
+logging.info("Imported All Modules Successfully")
 
 import config
 CONFIG = config.load_config(config.DEFAULT_CONFIG_PATH)
@@ -92,12 +94,20 @@ def create_tray_icon():
         image = Image.new('RGB', (64, 64), color='blue')
     
     menu = pystray.Menu(
-        pystray.MenuItem("Quit", quit_application)
+        pystray.MenuItem("Quit", quit_application),
+        pystray.MenuItem("Uninstall ImageToMaple", uninstall_from_tray)
     )
     
     icon = pystray.Icon("ImageToMaple", image, "Image To Maple", menu)
     logging.info("Tray icon successfully created")
     return icon
+
+def uninstall_from_tray(icon=None, item=None):
+    # No UI: remove the startup task, start the delete helper, then close the app.
+    # The helper deletes the exe, config and log as soon as the app has exited.
+    logging.info("Uninstalling from tray...")
+    uninstall_running_app_silently()
+    quit_application(icon)
 
 def quit_application(icon=None, item=None):
     logging.info("Shutting down...")
@@ -269,6 +279,8 @@ def image_to_maple(maple_exe: str, raw: bool = False):
     
     logging.info("Image to latex successful.")
     logging.debug("Converting latex to MathML...")
+
+    logging.info(latex)
     
     mathml = maple.latex_to_mathml( latex, maple_exe, raw )
     
@@ -317,7 +329,7 @@ def main():
     ping_thread.start()
     
     #keyboard.add_hotkey('ctrl+alt+v', lambda: process_clipboard(maple, False))
-    keyboard.add_hotkey(CONFIG["keybind"] if "keybind" in CONFIG else "ctrl+alt+shift+v", lambda: image_to_maple(maple, True))
+    keyboard.add_hotkey(CONFIG["keybind"] if "keybind" in CONFIG else "ctrl+alt+shift+v", lambda: image_to_maple(maple, False))
   
     logging.info("Running...")
     keyboard.wait()
@@ -332,7 +344,7 @@ def resource_path(relative_path):
 
 def handle_install():
     global CONFIG
-    if install.is_installed():
+    if install.is_task_installed("ImageToMapleStartup"):
         if install.is_version(version.__version__):
             return True
         else:
@@ -345,11 +357,14 @@ def handle_install():
                 uninstall_imagetomaple(True)
             else:
                 return False
-    cfg = install.install()
-    if not cfg:
-        logging.warning("Setup aborted.")
-        return False
-    CONFIG = config.load_config(config.DEFAULT_CONFIG_PATH)
+    
+    if not install.path_exists(config.DEFAULT_CONFIG_PATH):
+        cfg = install.install()
+        if not cfg:
+            logging.warning("Setup aborted.")
+            return False
+        CONFIG = config.load_config(config.DEFAULT_CONFIG_PATH)
+        return True
     return True
 
 if __name__ == '__main__':
